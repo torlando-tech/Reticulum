@@ -904,6 +904,18 @@ class Resource:
 
         if data:
             self.stream_file.write(data)
+            # Dirty file pages are charged to this process's memory footprint
+            # until the kernel writes them back, so a multi-megabyte streamed
+            # resource would otherwise pile its whole size against the iOS
+            # network-extension jetsam ceiling for the duration of the
+            # transfer. Periodic fsync bounds that charge to one interval.
+            self._stream_unsynced = getattr(self, "_stream_unsynced", 0) + len(data)
+            if self._stream_unsynced >= 4 * 1024 * 1024:
+                try:
+                    os.fsync(self.stream_file.fileno())
+                except Exception:
+                    pass
+                self._stream_unsynced = 0
 
     def _stream_close_files(self):
         try:
