@@ -124,6 +124,7 @@ class Resource:
     # The maximum size to auto-compress with
     # bz2 before sending.
     AUTO_COMPRESS_MAX_SIZE = 64 * 1024 * 1024
+    STREAM_DECOMP_CHUNK = 64 * 1024
 
     PART_TIMEOUT_FACTOR           = 4
     PART_TIMEOUT_FACTOR_AFTER_RTT = 2
@@ -216,6 +217,31 @@ class Resource:
             resource.waiting_for_hmu = False
             resource.receiving_part = False
             resource.consecutive_completed_height = -1
+
+            # Streaming reception: when the link token supports incremental
+            # decryption, parts are decrypted, decompressed and written to
+            # the resource file as they arrive, keeping memory usage bounded
+            # by the transfer window instead of the total resource size.
+            resource.stream = None
+            if resource.encrypted:
+                token = resource.link.get_token()
+                if token != None:
+                    resource.stream = token.stream_decryptor(resource.size)
+            if resource.stream != None:
+                try:
+                    resource.stream_file      = open(resource.storagepath, "ab" if resource.segment_index > 1 else "wb")
+                    resource.stream_flushed   = -1
+                    resource.stream_hash      = Hashes.ext_sha256()
+                    resource.stream_proof     = Hashes.ext_sha256()
+                    resource.stream_rh        = 0
+                    resource.stream_decomp    = bz2.BZ2Decompressor() if resource.compressed else None
+                    resource.stream_out_total = 0
+                    resource.stream_meta_header = b"" if (resource.has_metadata and resource.segment_index == 1) else None
+                    resource.stream_meta_left   = 0
+                    resource.stream_meta_file   = None
+                    resource.stream_proof_bytes = None
+                except Exception:
+                    resource.stream = None
 
             previous_window = resource.link.get_last_resource_window()
             previous_eifr   = resource.link.get_last_resource_eifr()
@@ -487,6 +513,10 @@ class Resource:
                 self.advertise()
         else:
             self.receive_lock = Lock()
+            self.stream = None
+            self.stream_file = None
+            self.stream_meta_file = None
+            self.stream_proof_bytes = None
             
 
     def hashmap_update_packet(self, plaintext):
@@ -691,59 +721,87 @@ class Resource:
         if not self.status == Resource.FAILED:
             try:
                 self.status = Resource.ASSEMBLING
-                stream = b"".join(self.parts)
-                # Retain occupied slots for late duplicate packets, but release
-                # the received payload before decrypting and stripping its prefix.
-                self.parts = [b""] * len(self.parts)
-
-                if self.encrypted: data = self.link.decrypt(stream)
-                else: data = stream
-                del stream
-
-                # Strip off random hash
-                data = data[Resource.RANDOM_HASH_SIZE:]
-
-                if not self.compressed: self.data = data
-                else:
-                    decompressor = bz2.BZ2Decompressor()
-                    self.data = decompressor.decompress(data, max_length=self.max_decompressed_size)
-                    if not decompressor.eof:
+                if getattr(self, "stream", None) != None:
+                    # Streaming reception: the plaintext has already been
+                    # decrypted, decompressed, hashed and written to disk as
+                    # the parts arrived. Only authentication finalisation
+                    # remains here.
+                    self._stream_flush()
+                    tail = self.stream.finalize()
+                    if tail:
+                        self._stream_plaintext(tail)
+                    if self.stream_decomp != None and not self.stream_decomp.eof:
                         self.status = Resource.CORRUPT
-                        self.cancel()
-                        RNS.log(f"Decompressed resource exceeded maximum decompressed size. The resource was rejected.", RNS.LOG_ERROR)
-                        return
-
-                digest = Hashes.ext_sha256()
-                digest.update(self.data)
-                digest.update(self.random_hash)
-                calculated_hash = digest.digest()
-                if calculated_hash == self.hash:
-                    if self.has_metadata and self.segment_index == 1:
-                        # TODO: Add early metadata_ready callback
-                        metadata_size = self.data[0] << 16 | self.data[1] << 8 | self.data[2]
-                        packed_metadata = self.data[3:3+metadata_size]
-                        metadata_file = open(self.meta_storagepath, "wb")
-                        metadata_file.write(packed_metadata)
-                        metadata_file.close()
-                        del packed_metadata
-                        data = self.data[3+metadata_size:]
+                        RNS.log(f"Decompressed resource did not conclude the compression stream. The resource was rejected.", RNS.LOG_ERROR)
                     else:
-                        data = self.data
+                        self._stream_close_files()
+                        self.stream_hash.update(self.random_hash)
+                        calculated_hash = self.stream_hash.digest()
+                        if calculated_hash == self.hash:
+                            self.stream_proof.update(self.hash)
+                            self.stream_proof_bytes = self.stream_proof.digest()
+                            self.status = Resource.COMPLETE
+                            self.data = open(self.storagepath, "rb")
+                            self.prove()
+                        else:
+                            self.status = Resource.CORRUPT
+                else:
+                    stream = b"".join(self.parts)
+                    # Retain occupied slots for late duplicate packets, but release
+                    # the received payload before decrypting and stripping its prefix.
+                    self.parts = [b""] * len(self.parts)
 
-                    self.file = open(self.storagepath, "ab")
-                    self.file.write(data)
-                    self.file.close()
-                    self.status = Resource.COMPLETE
-                    del data
-                    self.prove()
-                
-                else: self.status = Resource.CORRUPT
+                    if self.encrypted: data = self.link.decrypt(stream)
+                    else: data = stream
+                    del stream
+
+                    # Strip off random hash
+                    data = data[Resource.RANDOM_HASH_SIZE:]
+
+                    if not self.compressed: self.data = data
+                    else:
+                        decompressor = bz2.BZ2Decompressor()
+                        self.data = decompressor.decompress(data, max_length=self.max_decompressed_size)
+                        if not decompressor.eof:
+                            self.status = Resource.CORRUPT
+                            self.cancel()
+                            RNS.log(f"Decompressed resource exceeded maximum decompressed size. The resource was rejected.", RNS.LOG_ERROR)
+                            return
+
+                    digest = Hashes.ext_sha256()
+                    digest.update(self.data)
+                    digest.update(self.random_hash)
+                    calculated_hash = digest.digest()
+                    if calculated_hash == self.hash:
+                        if self.has_metadata and self.segment_index == 1:
+                            # TODO: Add early metadata_ready callback
+                            metadata_size = self.data[0] << 16 | self.data[1] << 8 | self.data[2]
+                            packed_metadata = self.data[3:3+metadata_size]
+                            metadata_file = open(self.meta_storagepath, "wb")
+                            metadata_file.write(packed_metadata)
+                            metadata_file.close()
+                            del packed_metadata
+                            data = self.data[3+metadata_size:]
+                        else:
+                            data = self.data
+
+                        self.file = open(self.storagepath, "ab")
+                        self.file.write(data)
+                        self.file.close()
+                        self.status = Resource.COMPLETE
+                        del data
+                        self.prove()
+
+                    else: self.status = Resource.CORRUPT
 
 
             except Exception as e:
                 RNS.log("Error while assembling received resource.", RNS.LOG_ERROR)
                 RNS.log("The contained exception was: "+str(e), RNS.LOG_ERROR)
                 self.status = Resource.CORRUPT
+
+            if getattr(self, "stream", None) != None and self.status == Resource.CORRUPT:
+                self._stream_cleanup()
 
             self.link.resource_concluded(self)
 
@@ -765,7 +823,8 @@ class Resource:
                         RNS.log("Error while executing resource assembled callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
 
                 try:
-                    if hasattr(self.data, "close") and callable(self.data.close): self.data.close()
+                    data_ref = getattr(self, "data", None)
+                    if hasattr(data_ref, "close") and callable(data_ref.close): data_ref.close()
                     if os.path.isfile(self.storagepath): os.unlink(self.storagepath)
 
                 except Exception as e:
@@ -774,14 +833,109 @@ class Resource:
                 RNS.log("Resource segment "+str(self.segment_index)+" of "+str(self.total_segments)+" received, waiting for next segment to be announced", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
 
+    def _stream_flush(self):
+        # Decrypts and persists every part that has become contiguous since
+        # the last flush. Flushed slots are marked with an empty bytes object
+        # so late duplicate parts are still recognised as already received
+        # and never re-requested.
+        f = self.stream_flushed + 1
+        h = self.consecutive_completed_height
+        while f <= h:
+            part = self.parts[f]
+            self.parts[f] = b""
+            if part != None and len(part) > 0:
+                plaintext = self.stream.update(part)
+                if plaintext:
+                    self._stream_plaintext(plaintext)
+            f += 1
+        self.stream_flushed = h
+
+    def _stream_plaintext(self, data):
+        # Routes freshly decrypted plaintext: strip the random hash prefix,
+        # decompress when needed, feed the integrity hashes and split the
+        # metadata (when present) from the payload before writing to disk.
+        if self.stream_rh < Resource.RANDOM_HASH_SIZE:
+            take = min(Resource.RANDOM_HASH_SIZE - self.stream_rh, len(data))
+            self.stream_rh += take
+            data = data[take:]
+            if not data: return
+
+        if self.stream_decomp != None:
+            # Decompress in bounded slices: a highly compressible or crafted
+            # resource must never cause a single allocation proportional to
+            # the decompressed size, only to the slice size.
+            while True:
+                if self.stream_decomp.eof:
+                    break
+                remaining = self.max_decompressed_size - self.stream_out_total
+                if remaining <= 0:
+                    raise ValueError("Decompressed resource exceeded maximum decompressed size")
+                limit = min(remaining, Resource.STREAM_DECOMP_CHUNK)
+                chunk = self.stream_decomp.decompress(data, max_length=limit)
+                data = b""
+                self.stream_out_total += len(chunk)
+                self._stream_route(chunk)
+                if len(chunk) < limit:
+                    break
+        else:
+            self._stream_route(data)
+
+    def _stream_route(self, data):
+        if not data: return
+        # The integrity and proof hashes cover the whole plaintext, including
+        # any metadata header, so they are updated before routing.
+        self.stream_hash.update(data)
+        self.stream_proof.update(data)
+
+        if self.stream_meta_header is not None:
+            while data and len(self.stream_meta_header) < 3:
+                take = min(3 - len(self.stream_meta_header), len(data))
+                self.stream_meta_header += data[:take]
+                data = data[take:]
+            if data and self.stream_meta_file is None:
+                self.stream_meta_left = int.from_bytes(self.stream_meta_header, "big")
+                self.stream_meta_file = open(self.meta_storagepath, "wb")
+            if data and self.stream_meta_file is not None and self.stream_meta_left > 0:
+                take = min(self.stream_meta_left, len(data))
+                self.stream_meta_file.write(data[:take])
+                self.stream_meta_left -= take
+                data = data[take:]
+
+        if data:
+            self.stream_file.write(data)
+
+    def _stream_close_files(self):
+        try:
+            if self.stream_file != None:
+                self.stream_file.close()
+        except Exception: pass
+        self.stream_file = None
+        try:
+            if self.stream_meta_file != None:
+                self.stream_meta_file.close()
+        except Exception: pass
+        self.stream_meta_file = None
+
+    def _stream_cleanup(self):
+        self._stream_close_files()
+        try:
+            if os.path.isfile(self.storagepath): os.unlink(self.storagepath)
+        except Exception: pass
+        try:
+            if os.path.isfile(self.meta_storagepath): os.unlink(self.meta_storagepath)
+        except Exception: pass
+
     def prove(self):
         if not self.status == Resource.FAILED:
             try:
-                digest = Hashes.ext_sha256()
-                digest.update(self.data)
-                digest.update(self.hash)
-                proof = digest.digest()
-                proof_data = self.hash+proof
+                if getattr(self, "stream_proof_bytes", None) != None:
+                    proof_data = self.hash+self.stream_proof_bytes
+                else:
+                    digest = Hashes.ext_sha256()
+                    digest.update(self.data)
+                    digest.update(self.hash)
+                    proof = digest.digest()
+                    proof_data = self.hash+proof
                 if not self.ensure_link(): return
                 proof_packet = RNS.Packet(self.link, proof_data, packet_type=RNS.Packet.PROOF, context=RNS.Packet.RESOURCE_PRF)
                 proof_packet.send()
@@ -917,6 +1071,15 @@ class Resource:
                     i += 1
 
                 self.receiving_part = False
+
+                if getattr(self, "stream", None) != None:
+                    try:
+                        self._stream_flush()
+                    except Exception as e:
+                        RNS.log(f"Error while stream-flushing received resource, rejecting transfer. The contained exception was: {e}", RNS.LOG_ERROR)
+                        self.status = Resource.CORRUPT
+                        self.cancel()
+                        return
 
                 if self.received_count == self.total_parts and not self.assembly_lock:
                     self.assembly_lock = True
@@ -1125,6 +1288,8 @@ class Resource:
         """
         Cancels transferring the resource.
         """
+        if getattr(self, "stream", None) != None or getattr(self, "stream_file", None) != None:
+            self._stream_cleanup()
         if self.next_segment: self.next_segment.cancel()
 
         if self.status == Resource.CORRUPT:

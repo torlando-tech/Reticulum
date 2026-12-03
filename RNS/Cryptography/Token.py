@@ -112,3 +112,137 @@ class Token():
                     iv = iv))
 
         except Exception as e: raise ValueError(f"Could not decrypt token: {e}")
+
+    def stream_decryptor(self, total_size):
+        """
+        Returns a ``TokenStreamDecryptor`` for incrementally decrypting a
+        token of ``total_size`` bytes, or ``None`` if the active crypto
+        provider does not support streaming decryption.
+        """
+        try:
+            return TokenStreamDecryptor(self, total_size)
+        except Exception:
+            return None
+
+
+class TokenStreamDecryptor():
+    """
+    Incremental counterpart to ``Token.decrypt()``. Accepts a token
+    (iv + ciphertext + hmac) in arbitrary-sized chunks via ``update()``,
+    which returns plaintext as it becomes available, and ``finalize()``,
+    which verifies the HMAC, unpad the plaintext and returns the final
+    plaintext tail.
+
+    The total token size must be known up front, since the trailing 32
+    bytes of the token are HMAC and not ciphertext. Authentication is
+    deferred to ``finalize()``: callers must discard all emitted plaintext
+    if ``finalize()`` raises.
+
+    Only available when the pyca/cryptography provider is active; use
+    ``Token.stream_decryptor()`` to obtain one, which returns ``None``
+    when streaming is unsupported.
+    """
+    IV_SIZE     = 16
+    HMAC_SIZE   = 32
+    BLOCK_SIZE  = 16
+    TAIL_HOLD   = 16  # Last plaintext block held back for PKCS7 unpadding
+
+    def __init__(self, token, total_size):
+        total_size = int(total_size)
+        if total_size < self.IV_SIZE+self.HMAC_SIZE+self.BLOCK_SIZE:
+            raise ValueError(f"Token of {total_size} bytes is too small for stream decryption")
+
+        self.total_size   = total_size
+        self._signing_key = token._signing_key
+        self._encryption_key = token._encryption_key
+
+        self._hmac     = HMAC.new(self._signing_key)
+        self._iv       = b""
+        self._decryptor = None
+        self._carry    = b""  # Sub-block ciphertext remainder
+        self._trailer  = b""  # Trailing HMAC bytes
+        self._tail     = b""  # Held-back plaintext tail
+        self._fed      = 0
+        self._finalized = False
+
+    def update(self, data):
+        """
+        Feeds the next chunk of the token and returns any plaintext that
+        became available (possibly ``b""``).
+        """
+        if self._finalized: raise ValueError("Token stream already finalized")
+        if not isinstance(data, bytes): raise TypeError("Token stream input must be bytes")
+
+        start = self._fed
+        end   = start+len(data)
+        if end > self.total_size: raise ValueError("More data fed than the token size")
+
+        ct_end = self.total_size - self.HMAC_SIZE
+
+        # The HMAC covers iv + ciphertext, ie everything but the last 32 bytes.
+        hmac_len = max(0, min(end, ct_end) - start)
+        if hmac_len: self._hmac.update(data[:hmac_len])
+
+        # The iv is the first 16 bytes of the token.
+        if start < self.IV_SIZE:
+            self._iv += data[:min(len(data), self.IV_SIZE - start)]
+            if len(self._iv) == self.IV_SIZE and self._decryptor is None:
+                self._decryptor = _stream_cbc_decryptor(self._encryption_key, self._iv)
+
+        # Ciphertext spans bytes [16, total_size-32).
+        out = b""
+        ct_start = max(start, self.IV_SIZE)
+        ct_stop  = min(end, ct_end)
+        if ct_stop > ct_start:
+            self._carry += data[ct_start-start:ct_stop-start]
+            aligned = len(self._carry) - (len(self._carry) % self.BLOCK_SIZE)
+            if aligned:
+                out += self._decryptor.update(self._carry[:aligned])
+                self._carry = self._carry[aligned:]
+
+        # The last 32 bytes are the HMAC trailer.
+        if end > ct_end:
+            self._trailer += data[max(0, ct_end-start):]
+
+        self._fed = end
+
+        # Hold back the final block for PKCS7 unpadding in finalize().
+        if out:
+            buf  = self._tail + out
+            keep = min(self.TAIL_HOLD, len(buf))
+            self._tail = buf[len(buf)-keep:]
+            return buf[:len(buf)-keep]
+        return b""
+
+    def finalize(self):
+        """
+        Verifies the HMAC and unpads the plaintext. Returns the remaining
+        plaintext tail, or raises ``ValueError`` if the token is invalid
+        or incomplete. All plaintext emitted by ``update()`` must only be
+        trusted after this returns successfully.
+        """
+        if self._finalized: raise ValueError("Token stream already finalized")
+        if self._fed != self.total_size: raise ValueError("Token stream incomplete")
+        self._finalized = True
+
+        if not HMAC.compare_digest(self._trailer, self._hmac.digest()):
+            raise ValueError("Token stream HMAC was invalid")
+        if self._carry:
+            raise ValueError("Token stream ended on an unaligned block")
+        self._decryptor.finalize()
+
+        return PKCS7.unpad(self._tail)
+
+
+def _stream_cbc_decryptor(key, iv):
+    import RNS.Cryptography.Provider as cp
+    if cp.PROVIDER != cp.PROVIDER_PYCA:
+        raise ValueError("Streaming token decryption requires the pyca provider")
+
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    import RNS.vendor.platformutils as pu
+    if pu.cryptography_old_api():
+        from cryptography.hazmat.backends import default_backend
+        return Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend()).decryptor()
+    else:
+        return Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()

@@ -1252,6 +1252,16 @@ class Link:
                                 threading.Thread(target=job, daemon=True).start()
                                 self.__update_phy_stats(packet, query_shared=True)
 
+    def get_token(self):
+        """
+        Returns the link's crypto token, instantiating it from the derived
+        key if necessary, or ``None`` if it could not be created.
+        """
+        if not self.token:
+            try: self.token = Token(self.derived_key)
+            except Exception: return None
+        return self.token
+
     def encrypt(self, plaintext):
         try:
             if not self.token:
