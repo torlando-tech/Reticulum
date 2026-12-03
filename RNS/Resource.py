@@ -240,6 +240,7 @@ class Resource:
                     resource.stream_meta_left   = 0
                     resource.stream_meta_file   = None
                     resource.stream_proof_bytes = None
+                    RNS.log(f"Streaming reception enabled for {RNS.prettyhexrep(resource.hash)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                 except Exception:
                     resource.stream = None
 
