@@ -952,8 +952,8 @@ def _unpackb3(s, **options):
     {'compact': True, 'schema': 0}
     >>>
     """
-    if not isinstance(s, (bytes, bytearray)):
-        raise TypeError("packed data must be type 'bytes' or 'bytearray'")
+    if not isinstance(s, (bytes, bytearray, memoryview)):
+        raise TypeError("packed data must be type 'bytes', 'bytearray' or 'memoryview'")
     return _unpack(io.BytesIO(s), options)
 
 #############################################################################
