@@ -1322,6 +1322,31 @@ class Identity:
         else:
             raise KeyError("Signature validation failed because identity does not hold a public key")
 
+    def validate_streaming(self, signature, chunks):
+        """
+        Validates an Ed25519 signature over a message supplied as an
+        iterable of byte chunks, without materialising the message as
+        one contiguous buffer. Ed25519 verification only depends on
+        the message through h = SHA-512(R || A || M), so the chunks
+        are hashed incrementally and the point check runs at constant
+        size regardless of message length - which matters on memory-
+        constrained platforms where a payload-sized copy for a large
+        signed message is unaffordable. Uses the pure-Python RFC 8032
+        implementation (pinned to RFC test vectors and to differential
+        agreement with the backend verifier); prefer plain validate()
+        for small messages.
+
+        :param signature: The 64-byte signature to validate.
+        :param chunks: An iterable of byte buffers concatenating to the message.
+        :returns: True if the signature is valid, otherwise False.
+        :raises: *KeyError* if the instance does not hold a public key.
+        """
+        if self.sig_pub_bytes != None:
+            from RNS.Internals.ed25519_stream import verify_streamed
+            return verify_streamed(self.sig_pub_bytes, signature, chunks)
+        else:
+            raise KeyError("Signature validation failed because identity does not hold a public key")
+
     def prove(self, packet, destination=None):
         signature = self.sign(packet.packet_hash)
         if RNS.Reticulum.should_use_implicit_proof():
