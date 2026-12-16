@@ -229,6 +229,38 @@ class ResourceLowMemoryTests(unittest.TestCase):
     def test_low_memory_mode_is_off_by_default(self):
         self.assertFalse(Resource.LOW_MEMORY_MODE)
 
+    def test_reticulum_config_option_sets_low_memory_mode(self):
+        from RNS.Reticulum import Reticulum
+        from RNS.vendor.configobj import ConfigObj
+        config_path = os.path.join(self.tempdir, "config")
+        with open(config_path, "w") as file_obj:
+            file_obj.write("[reticulum]\nlow_memory_resource_receive = yes\n")
+        reticulum = Reticulum.__new__(Reticulum)
+        reticulum.config = ConfigObj(config_path)
+        reticulum.requested_loglevel = None
+        reticulum.requested_verbosity = None
+        reticulum.shared_instance_type = None
+        reticulum.use_af_unix = False
+        reticulum.local_socket_path = None
+        reticulum.rpc_key = None
+        reticulum.is_shared_instance = False
+        reticulum.is_standalone_instance = False
+        previous_mode = Resource.LOW_MEMORY_MODE
+        previous_configdir = Reticulum.configdir
+        previous_queue_length = getattr(Reticulum, "_Reticulum__inbound_data_queue_length", None)
+        Reticulum.configdir = self.tempdir
+        Reticulum._Reticulum__inbound_data_queue_length = None
+        configured_mode = None
+        try:
+            with patch.object(RNS.Transport, "ensure_identity", lambda: None), patch.object(Reticulum, "_Reticulum__start_local_interface", lambda self: None):
+                reticulum._Reticulum__apply_config()
+            configured_mode = Resource.LOW_MEMORY_MODE
+        finally:
+            Resource.LOW_MEMORY_MODE = previous_mode
+            Reticulum.configdir = previous_configdir
+            Reticulum._Reticulum__inbound_data_queue_length = previous_queue_length
+        self.assertTrue(configured_mode)
+
     def test_link_get_token(self):
         link = Link.__new__(Link)
         link.token = None

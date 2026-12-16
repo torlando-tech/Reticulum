@@ -593,6 +593,10 @@ class Reticulum:
                 if option == "share_instance":
                     value = self.config["reticulum"].as_bool(option)
                     self.share_instance = value
+
+                if option == "low_memory_resource_receive":
+                    value = self.config["reticulum"].as_bool(option)
+                    RNS.Resource.LOW_MEMORY_MODE = value
                 
                 if RNS.vendor.platformutils.use_af_unix():
                     if option == "instance_name":
@@ -2640,6 +2644,14 @@ enable_transport = False
 # is optional and can be removed for brevity.
 
 share_instance = Yes
+
+
+# Optional low-memory incoming resource receive mode. When enabled,
+# incoming encrypted resources are decrypted and assembled incrementally
+# instead of holding all received parts in memory. Intended for memory-
+# constrained hosts such as iOS Network Extensions.
+
+low_memory_resource_receive = False
 
 
 # If you want to run multiple *different* shared instances
