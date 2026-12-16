@@ -1236,7 +1236,7 @@ class Resource:
 
             if not self.status == Resource.FAILED:
                 self.status = Resource.TRANSFERRING
-                if self.low_memory:
+                if getattr(self, "low_memory", False):
                     if not self._low_memory_receive_part(packet):
                         self.receiving_part = False
                         return
@@ -1313,7 +1313,7 @@ class Resource:
         while self.receiving_part:
             sleep(0.001)
 
-        if self.low_memory:
+        if getattr(self, "low_memory", False):
             self._low_memory_request_next()
             return
 
