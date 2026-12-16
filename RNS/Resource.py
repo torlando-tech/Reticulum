@@ -414,6 +414,7 @@ class Resource:
             else:                 data = resource_data
 
         self.status = Resource.NONE
+        self.low_memory = False
         self.link   = link
         if self.link.mtu: self.sdu = self.link.mtu - RNS.Reticulum.HEADER_MAXSIZE - RNS.Reticulum.IFAC_MIN_SIZE
         else:             self.sdu = link.mdu or Resource.SDU
@@ -572,7 +573,7 @@ class Resource:
     def hashmap_update(self, segment, hashmap):
         if not self.status == Resource.FAILED:
             self.status = Resource.TRANSFERRING
-            if self.low_memory:
+            if getattr(self, "low_memory", False):
                 self._low_memory_hashmap_update(segment, hashmap)
                 return
             seg_len = ResourceAdvertisement.HASHMAP_MAX_LEN
@@ -762,7 +763,7 @@ class Resource:
                 sleep(min(sleep_time, Resource.WATCHDOG_MAX_SLEEP))
 
     def assemble(self):
-        if self.low_memory:
+        if getattr(self, "low_memory", False):
             self._low_memory_assemble()
             return
         if not self.status == Resource.FAILED:
