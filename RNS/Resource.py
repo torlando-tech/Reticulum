@@ -223,25 +223,7 @@ class Resource:
             resource.receiving_part = False
             resource.consecutive_completed_height = -1
 
-            resource.low_memory = False
-            resource.low_memory_hashmap = None
-            resource.low_memory_received = None
-            resource.low_memory_ct_path = resource.storagepath + ".ct"
-            resource.low_memory_ct_file = None
-            resource.low_memory_plaintext_file = None
-            resource.low_memory_decryptor = None
-            resource.low_memory_decomp = None
-            resource.low_memory_hash = None
-            resource.low_memory_proof = None
-            resource.low_memory_rh = 0
-            resource.low_memory_out_total = 0
-            resource.low_memory_meta_header = None
-            resource.low_memory_meta_left = 0
-            resource.low_memory_meta_file = None
-            resource.low_memory_proof_bytes = None
-            resource.low_memory_flushed = -1
-            resource.low_memory_ct_unsynced = 0
-            resource.low_memory_plain_unsynced = 0
+            resource._low_memory_reset()
 
             if Resource.LOW_MEMORY_MODE and resource.encrypted:
                 token = resource.link.get_token()
@@ -249,44 +231,10 @@ class Resource:
                     decryptor = token.stream_decryptor(resource.size)
                     if decryptor is not None:
                         try:
-                            resource.low_memory = True
-                            resource.parts = None
-                            resource.hashmap = None
-                            resource.low_memory_hashmap = bytearray(resource.total_parts * Resource.MAPHASH_LEN)
-                            resource.low_memory_received = bytearray((resource.total_parts + 7) // 8)
-                            resource.low_memory_decryptor = decryptor
-                            resource.low_memory_hash = RNS.Cryptography.Hashes.ext_sha256()
-                            resource.low_memory_proof = RNS.Cryptography.Hashes.ext_sha256()
-                            resource.low_memory_decomp = bz2.BZ2Decompressor() if resource.compressed else None
-                            resource.low_memory_meta_header = b"" if (resource.has_metadata and resource.segment_index == 1) else None
-                            resource.low_memory_meta_left = 0
-                            resource.low_memory_meta_file = None
-                            resource.low_memory_ct_file = open(resource.low_memory_ct_path, "w+b")
-                            resource.low_memory_plaintext_file = open(resource.storagepath, "wb" if resource.segment_index == 1 else "ab")
+                            resource._low_memory_begin(decryptor)
                             RNS.log(f"Low-memory resource reception enabled for {RNS.prettyhexrep(resource.hash)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
                         except Exception:
-                            try:
-                                if resource.low_memory_ct_file is not None: resource.low_memory_ct_file.close()
-                                if resource.low_memory_plaintext_file is not None: resource.low_memory_plaintext_file.close()
-                            except Exception: pass
-                            resource.low_memory = False
-                            resource.parts = [None] * resource.total_parts
-                            resource.hashmap = [None] * resource.total_parts
-                            resource.low_memory_hashmap = None
-                            resource.low_memory_received = None
-                            resource.low_memory_decryptor = None
-                            resource.low_memory_hash = None
-                            resource.low_memory_proof = None
-                            resource.low_memory_meta_header = None
-                            resource.low_memory_meta_left = 0
-                            resource.low_memory_meta_file = None
-                            resource.low_memory_ct_file = None
-                            resource.low_memory_plaintext_file = None
-                            resource.low_memory_decomp = None
-                            resource.low_memory_proof_bytes = None
-                            resource.low_memory_flushed = -1
-                            resource.low_memory_ct_unsynced = 0
-                            resource.low_memory_plain_unsynced = 0
+                            resource._low_memory_reset()
 
             previous_window = resource.link.get_last_resource_window()
             previous_eifr   = resource.link.get_last_resource_eifr()
@@ -852,6 +800,44 @@ class Resource:
                 RNS.log("Resource segment "+str(self.segment_index)+" of "+str(self.total_segments)+" received, waiting for next segment to be announced", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
 
+    def _low_memory_reset(self):
+        self._low_memory_close_files()
+        self.low_memory = False
+        self.parts = [None] * self.total_parts
+        self.hashmap = [None] * self.total_parts
+        self.low_memory_hashmap = None
+        self.low_memory_received = None
+        self.low_memory_ct_path = self.storagepath + ".ct"
+        self.low_memory_decryptor = None
+        self.low_memory_decomp = None
+        self.low_memory_hash = None
+        self.low_memory_proof = None
+        self.low_memory_rh = 0
+        self.low_memory_out_total = 0
+        self.low_memory_meta_header = None
+        self.low_memory_meta_left = 0
+        self.low_memory_meta_file = None
+        self.low_memory_proof_bytes = None
+        self.low_memory_flushed = -1
+        self.low_memory_ct_unsynced = 0
+        self.low_memory_plain_unsynced = 0
+
+    def _low_memory_begin(self, decryptor):
+        self.low_memory = True
+        self.parts = None
+        self.hashmap = None
+        self.low_memory_hashmap = bytearray(self.total_parts * Resource.MAPHASH_LEN)
+        self.low_memory_received = bytearray((self.total_parts + 7) // 8)
+        self.low_memory_decryptor = decryptor
+        self.low_memory_hash = RNS.Cryptography.Hashes.ext_sha256()
+        self.low_memory_proof = RNS.Cryptography.Hashes.ext_sha256()
+        self.low_memory_decomp = bz2.BZ2Decompressor() if self.compressed else None
+        self.low_memory_meta_header = b"" if (self.has_metadata and self.segment_index == 1) else None
+        self.low_memory_meta_left = 0
+        self.low_memory_meta_file = None
+        self.low_memory_ct_file = open(self.low_memory_ct_path, "w+b")
+        self.low_memory_plaintext_file = open(self.storagepath, "wb" if self.segment_index == 1 else "ab")
+
     def _low_memory_is_received(self, idx):
         return bool(self.low_memory_received[idx >> 3] & (1 << (idx & 7)))
 
@@ -998,17 +984,20 @@ class Resource:
             if not data: return
 
         if self.low_memory_decomp != None:
-            while True:
-                if self.low_memory_decomp.eof: break
+            pending_input = data
+            while not self.low_memory_decomp.eof:
                 remaining = self.max_decompressed_size - self.low_memory_out_total
                 if remaining <= 0:
                     raise ValueError("Decompressed resource exceeded maximum decompressed size")
                 limit = min(remaining, Resource.LOW_MEMORY_DECOMP_CHUNK)
-                chunk = self.low_memory_decomp.decompress(data, max_length=limit)
-                data = b""
+                chunk = self.low_memory_decomp.decompress(pending_input, max_length=limit)
+                # The first iteration consumes the new plaintext; later iterations
+                # drain output buffered inside the decompressor from that input.
+                pending_input = b""
                 self.low_memory_out_total += len(chunk)
                 self._low_memory_route(chunk)
-                if len(chunk) < limit: break
+                if len(chunk) < limit:
+                    break
         else:
             self._low_memory_route(data)
 
@@ -1040,18 +1029,12 @@ class Resource:
                 self.low_memory_plain_unsynced = 0
 
     def _low_memory_close_files(self):
-        try:
-            if self.low_memory_ct_file != None: self.low_memory_ct_file.close()
-        except Exception: pass
-        self.low_memory_ct_file = None
-        try:
-            if self.low_memory_plaintext_file != None: self.low_memory_plaintext_file.close()
-        except Exception: pass
-        self.low_memory_plaintext_file = None
-        try:
-            if self.low_memory_meta_file != None: self.low_memory_meta_file.close()
-        except Exception: pass
-        self.low_memory_meta_file = None
+        for attr in ("low_memory_ct_file", "low_memory_plaintext_file", "low_memory_meta_file"):
+            file_obj = getattr(self, attr, None)
+            try:
+                if file_obj is not None: file_obj.close()
+            except Exception: pass
+            setattr(self, attr, None)
 
     def _low_memory_cleanup(self):
         self._low_memory_close_files()
