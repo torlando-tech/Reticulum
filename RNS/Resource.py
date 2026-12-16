@@ -125,6 +125,12 @@ class Resource:
     # bz2 before sending.
     AUTO_COMPRESS_MAX_SIZE = 64 * 1024 * 1024
 
+    # Optional low-memory incoming-resource mode. Off by default; the legacy
+    # upstream receive/assemble path remains untouched when disabled.
+    LOW_MEMORY_MODE = False
+    LOW_MEMORY_DECOMP_CHUNK = 16 * 1024
+    LOW_MEMORY_FSYNC_INTERVAL = 1 * 1024 * 1024
+
     PART_TIMEOUT_FACTOR           = 4
     PART_TIMEOUT_FACTOR_AFTER_RTT = 2
     PROOF_TIMEOUT_FACTOR          = 3
@@ -216,6 +222,71 @@ class Resource:
             resource.waiting_for_hmu = False
             resource.receiving_part = False
             resource.consecutive_completed_height = -1
+
+            resource.low_memory = False
+            resource.low_memory_hashmap = None
+            resource.low_memory_received = None
+            resource.low_memory_ct_path = resource.storagepath + ".ct"
+            resource.low_memory_ct_file = None
+            resource.low_memory_plaintext_file = None
+            resource.low_memory_decryptor = None
+            resource.low_memory_decomp = None
+            resource.low_memory_hash = None
+            resource.low_memory_proof = None
+            resource.low_memory_rh = 0
+            resource.low_memory_out_total = 0
+            resource.low_memory_meta_header = None
+            resource.low_memory_meta_left = 0
+            resource.low_memory_meta_file = None
+            resource.low_memory_proof_bytes = None
+            resource.low_memory_flushed = -1
+            resource.low_memory_ct_unsynced = 0
+            resource.low_memory_plain_unsynced = 0
+
+            if Resource.LOW_MEMORY_MODE and resource.encrypted:
+                token = resource.link.get_token()
+                if token is not None:
+                    decryptor = token.stream_decryptor(resource.size)
+                    if decryptor is not None:
+                        try:
+                            resource.low_memory = True
+                            resource.parts = None
+                            resource.hashmap = None
+                            resource.low_memory_hashmap = bytearray(resource.total_parts * Resource.MAPHASH_LEN)
+                            resource.low_memory_received = bytearray((resource.total_parts + 7) // 8)
+                            resource.low_memory_decryptor = decryptor
+                            resource.low_memory_hash = RNS.Cryptography.Hashes.ext_sha256()
+                            resource.low_memory_proof = RNS.Cryptography.Hashes.ext_sha256()
+                            resource.low_memory_decomp = bz2.BZ2Decompressor() if resource.compressed else None
+                            resource.low_memory_meta_header = b"" if (resource.has_metadata and resource.segment_index == 1) else None
+                            resource.low_memory_meta_left = 0
+                            resource.low_memory_meta_file = None
+                            resource.low_memory_ct_file = open(resource.low_memory_ct_path, "w+b")
+                            resource.low_memory_plaintext_file = open(resource.storagepath, "wb" if resource.segment_index == 1 else "ab")
+                            RNS.log(f"Low-memory resource reception enabled for {RNS.prettyhexrep(resource.hash)}", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                        except Exception:
+                            try:
+                                if resource.low_memory_ct_file is not None: resource.low_memory_ct_file.close()
+                                if resource.low_memory_plaintext_file is not None: resource.low_memory_plaintext_file.close()
+                            except Exception: pass
+                            resource.low_memory = False
+                            resource.parts = [None] * resource.total_parts
+                            resource.hashmap = [None] * resource.total_parts
+                            resource.low_memory_hashmap = None
+                            resource.low_memory_received = None
+                            resource.low_memory_decryptor = None
+                            resource.low_memory_hash = None
+                            resource.low_memory_proof = None
+                            resource.low_memory_meta_header = None
+                            resource.low_memory_meta_left = 0
+                            resource.low_memory_meta_file = None
+                            resource.low_memory_ct_file = None
+                            resource.low_memory_plaintext_file = None
+                            resource.low_memory_decomp = None
+                            resource.low_memory_proof_bytes = None
+                            resource.low_memory_flushed = -1
+                            resource.low_memory_ct_unsynced = 0
+                            resource.low_memory_plain_unsynced = 0
 
             previous_window = resource.link.get_last_resource_window()
             previous_eifr   = resource.link.get_last_resource_eifr()
@@ -501,6 +572,9 @@ class Resource:
     def hashmap_update(self, segment, hashmap):
         if not self.status == Resource.FAILED:
             self.status = Resource.TRANSFERRING
+            if self.low_memory:
+                self._low_memory_hashmap_update(segment, hashmap)
+                return
             seg_len = ResourceAdvertisement.HASHMAP_MAX_LEN
             hashes = len(hashmap)//Resource.MAPHASH_LEN
             for i in range(0,hashes):
@@ -688,6 +762,9 @@ class Resource:
                 sleep(min(sleep_time, Resource.WATCHDOG_MAX_SLEEP))
 
     def assemble(self):
+        if self.low_memory:
+            self._low_memory_assemble()
+            return
         if not self.status == Resource.FAILED:
             try:
                 self.status = Resource.ASSEMBLING
@@ -774,14 +851,285 @@ class Resource:
                 RNS.log("Resource segment "+str(self.segment_index)+" of "+str(self.total_segments)+" received, waiting for next segment to be announced", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
 
+    def _low_memory_is_received(self, idx):
+        return bool(self.low_memory_received[idx >> 3] & (1 << (idx & 7)))
+
+    def _low_memory_mark_received(self, idx):
+        self.low_memory_received[idx >> 3] |= 1 << (idx & 7)
+
+    def _low_memory_hashmap_update(self, segment, hashmap):
+        seg_len = ResourceAdvertisement.HASHMAP_MAX_LEN
+        hashes = len(hashmap)//Resource.MAPHASH_LEN
+        for i in range(0, hashes):
+            idx = i + segment*seg_len
+            if idx >= self.total_parts: break
+            if idx >= self.hashmap_height: self.hashmap_height = idx+1
+            self.low_memory_hashmap[idx*Resource.MAPHASH_LEN:(idx+1)*Resource.MAPHASH_LEN] = hashmap[i*Resource.MAPHASH_LEN:(i+1)*Resource.MAPHASH_LEN]
+
+        if hashes < 1 and segment != 0:
+            RNS.log("Invalid HMU received, cancelling transfer", RNS.LOG_ERROR)
+            self.cancel()
+
+        else:
+            if hashes == 0 and segment == 0: RNS.log(f"Received HMU-less resource advertisement, requesting initial hashmap", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+            self.waiting_for_hmu = False
+            self.request_next()
+
+    def _low_memory_request_next(self):
+        if not self.status == Resource.FAILED:
+            if not self.waiting_for_hmu:
+                self.outstanding_parts = 0
+                hashmap_exhausted = Resource.HASHMAP_IS_NOT_EXHAUSTED
+                requested_hashes = b""
+
+                if self.hashmap_height == 0:
+                    hashmap_exhausted = Resource.HASHMAP_IS_EMPTY
+                else:
+                    i = 0
+                    pn = self.consecutive_completed_height+1
+                    search_size = self.window
+                    for idx in range(pn, min(pn+search_size, self.total_parts)):
+                        if not self._low_memory_is_received(idx):
+                            if idx < self.hashmap_height:
+                                part_hash = self.low_memory_hashmap[idx*Resource.MAPHASH_LEN:(idx+1)*Resource.MAPHASH_LEN]
+                                requested_hashes += part_hash
+                                self.outstanding_parts += 1
+                                i += 1
+                            else:
+                                hashmap_exhausted = Resource.HASHMAP_IS_EXHAUSTED
+                        if i >= self.window or hashmap_exhausted == Resource.HASHMAP_IS_EXHAUSTED:
+                            break
+
+                hmu_part = bytes([hashmap_exhausted])
+                if hashmap_exhausted == Resource.HASHMAP_IS_EXHAUSTED:
+                    last_map_hash = self.low_memory_hashmap[(self.hashmap_height-1)*Resource.MAPHASH_LEN:self.hashmap_height*Resource.MAPHASH_LEN]
+                    hmu_part += last_map_hash
+                    self.waiting_for_hmu = True
+                if hashmap_exhausted == Resource.HASHMAP_IS_EMPTY:
+                    self.waiting_for_hmu = True
+
+                request_data = hmu_part + self.hash + requested_hashes
+                request_packet = RNS.Packet(self.link, request_data, context = RNS.Packet.RESOURCE_REQ)
+                try:
+                    if not self.ensure_link(): return
+                    request_packet.send()
+                    self.last_activity = time.time()
+                    self.req_sent = self.last_activity
+                    self.req_sent_bytes = len(request_packet.raw)
+                    self.rtt_rxd_bytes_at_part_req = self.rtt_rxd_bytes
+                    self.req_resp = None
+                except Exception as e:
+                    RNS.log("Could not send resource request packet on link "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
+                    self.cancel()
+
+    def _low_memory_receive_part(self, packet):
+        part_data = packet.data
+        part_hash = self.get_map_hash(part_data)
+
+        search_start = self.consecutive_completed_height+1
+        search_end = min(search_start + self.window, self.total_parts)
+        found = None
+        for idx in range(search_start, search_end):
+            if self.low_memory_hashmap[idx*Resource.MAPHASH_LEN:(idx+1)*Resource.MAPHASH_LEN] == part_hash:
+                if not self._low_memory_is_received(idx):
+                    found = idx
+                    break
+
+        if found is None:
+            return True
+
+        offset = found * self.sdu
+        self.low_memory_ct_file.seek(offset)
+        self.low_memory_ct_file.write(part_data)
+        self.low_memory_ct_unsynced += len(part_data)
+        if self.low_memory_ct_unsynced >= Resource.LOW_MEMORY_FSYNC_INTERVAL:
+            try: os.fsync(self.low_memory_ct_file.fileno())
+            except Exception: pass
+            self.low_memory_ct_unsynced = 0
+
+        self._low_memory_mark_received(found)
+        self.rtt_rxd_bytes += len(part_data)
+        self.received_count += 1
+        self.outstanding_parts -= 1
+
+        cp = self.consecutive_completed_height + 1
+        while cp < self.total_parts and self._low_memory_is_received(cp):
+            self.consecutive_completed_height = cp
+            cp += 1
+
+        try:
+            self._low_memory_flush()
+        except Exception as e:
+            RNS.log("Error while decrypting low-memory resource part. The contained exception was: "+str(e), RNS.LOG_ERROR)
+            self.status = Resource.CORRUPT
+            self.cancel()
+            return False
+
+        if self.__progress_callback != None:
+            try:
+                self.__progress_callback(self)
+            except Exception as e:
+                RNS.log("Error while executing progress callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
+
+        return True
+
+    def _low_memory_flush(self):
+        f = self.low_memory_flushed + 1
+        h = self.consecutive_completed_height
+        while f <= h:
+            offset = f * self.sdu
+            length = min(self.sdu, self.size - offset)
+            self.low_memory_ct_file.seek(offset)
+            data = self.low_memory_ct_file.read(length)
+            if len(data) != length:
+                raise ValueError("Low-memory ciphertext staging file is shorter than expected")
+            plaintext = self.low_memory_decryptor.update(data)
+            if plaintext:
+                self._low_memory_plaintext(plaintext)
+            self.low_memory_flushed = f
+            f += 1
+
+    def _low_memory_plaintext(self, data):
+        if self.low_memory_rh < Resource.RANDOM_HASH_SIZE:
+            take = min(Resource.RANDOM_HASH_SIZE - self.low_memory_rh, len(data))
+            self.low_memory_rh += take
+            data = data[take:]
+            if not data: return
+
+        if self.low_memory_decomp != None:
+            while True:
+                if self.low_memory_decomp.eof: break
+                remaining = self.max_decompressed_size - self.low_memory_out_total
+                if remaining <= 0:
+                    raise ValueError("Decompressed resource exceeded maximum decompressed size")
+                limit = min(remaining, Resource.LOW_MEMORY_DECOMP_CHUNK)
+                chunk = self.low_memory_decomp.decompress(data, max_length=limit)
+                data = b""
+                self.low_memory_out_total += len(chunk)
+                self._low_memory_route(chunk)
+                if len(chunk) < limit: break
+        else:
+            self._low_memory_route(data)
+
+    def _low_memory_route(self, data):
+        if not data: return
+        self.low_memory_hash.update(data)
+        self.low_memory_proof.update(data)
+
+        if self.low_memory_meta_header != None:
+            while data and len(self.low_memory_meta_header) < 3:
+                take = min(3 - len(self.low_memory_meta_header), len(data))
+                self.low_memory_meta_header += data[:take]
+                data = data[take:]
+            if data and self.low_memory_meta_file == None:
+                self.low_memory_meta_left = int.from_bytes(self.low_memory_meta_header, "big")
+                self.low_memory_meta_file = open(self.meta_storagepath, "wb")
+            if data and self.low_memory_meta_file != None and self.low_memory_meta_left > 0:
+                take = min(self.low_memory_meta_left, len(data))
+                self.low_memory_meta_file.write(data[:take])
+                self.low_memory_meta_left -= take
+                data = data[take:]
+
+        if data:
+            self.low_memory_plaintext_file.write(data)
+            self.low_memory_plain_unsynced += len(data)
+            if self.low_memory_plain_unsynced >= Resource.LOW_MEMORY_FSYNC_INTERVAL:
+                try: os.fsync(self.low_memory_plaintext_file.fileno())
+                except Exception: pass
+                self.low_memory_plain_unsynced = 0
+
+    def _low_memory_close_files(self):
+        try:
+            if self.low_memory_ct_file != None: self.low_memory_ct_file.close()
+        except Exception: pass
+        self.low_memory_ct_file = None
+        try:
+            if self.low_memory_plaintext_file != None: self.low_memory_plaintext_file.close()
+        except Exception: pass
+        self.low_memory_plaintext_file = None
+        try:
+            if self.low_memory_meta_file != None: self.low_memory_meta_file.close()
+        except Exception: pass
+        self.low_memory_meta_file = None
+
+    def _low_memory_cleanup(self):
+        self._low_memory_close_files()
+        for path in (self.low_memory_ct_path, self.storagepath, self.meta_storagepath):
+            try:
+                if path and os.path.isfile(path): os.unlink(path)
+            except Exception: pass
+
+    def _low_memory_assemble(self):
+        if not self.status == Resource.FAILED:
+            try:
+                self.status = Resource.ASSEMBLING
+                self._low_memory_flush()
+                tail = self.low_memory_decryptor.finalize()
+                if tail:
+                    self._low_memory_plaintext(tail)
+                if self.low_memory_decomp != None and not self.low_memory_decomp.eof:
+                    self.status = Resource.CORRUPT
+                    RNS.log("Decompressed resource did not conclude the compression stream. The resource was rejected.", RNS.LOG_ERROR)
+                else:
+                    self._low_memory_close_files()
+                    self.low_memory_hash.update(self.random_hash)
+                    calculated_hash = self.low_memory_hash.digest()
+                    if calculated_hash == self.hash:
+                        self.low_memory_proof.update(self.hash)
+                        self.low_memory_proof_bytes = self.low_memory_proof.digest()
+                        self.status = Resource.COMPLETE
+                        try:
+                            if self.low_memory_ct_path and os.path.isfile(self.low_memory_ct_path): os.unlink(self.low_memory_ct_path)
+                        except Exception: pass
+                        self.prove()
+                    else:
+                        self.status = Resource.CORRUPT
+            except Exception as e:
+                RNS.log("Error while assembling received resource.", RNS.LOG_ERROR)
+                RNS.log("The contained exception was: "+str(e), RNS.LOG_ERROR)
+                self.status = Resource.CORRUPT
+
+            if self.status == Resource.CORRUPT:
+                self._low_memory_cleanup()
+
+            self.link.resource_concluded(self)
+
+            if self.segment_index == self.total_segments:
+                if self.callback != None:
+                    if not os.path.isfile(self.meta_storagepath):
+                        self.metadata = None
+                    else:
+                        metadata_file = open(self.meta_storagepath, "rb")
+                        self.metadata = umsgpack.unpackb(metadata_file.read())
+                        metadata_file.close()
+                        try: os.unlink(self.meta_storagepath)
+                        except Exception as e:
+                            RNS.log(f"Error while cleaning up resource metadata file, the contained exception was: {e}", RNS.LOG_ERROR)
+                    self.data = open(self.storagepath, "rb")
+                    try: self.callback(self)
+                    except Exception as e:
+                        RNS.log("Error while executing resource assembled callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
+                try:
+                    data_ref = getattr(self, "data", None)
+                    if hasattr(data_ref, "close") and callable(data_ref.close): data_ref.close()
+                    if os.path.isfile(self.storagepath): os.unlink(self.storagepath)
+                    if self.low_memory_ct_path and os.path.isfile(self.low_memory_ct_path): os.unlink(self.low_memory_ct_path)
+                except Exception as e:
+                    RNS.log(f"Error while cleaning up resource files, the contained exception was: {e}", RNS.LOG_ERROR)
+            else:
+                RNS.log("Resource segment "+str(self.segment_index)+" of "+str(self.total_segments)+" received, waiting for next segment to be announced", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+
     def prove(self):
         if not self.status == Resource.FAILED:
             try:
-                digest = Hashes.ext_sha256()
-                digest.update(self.data)
-                digest.update(self.hash)
-                proof = digest.digest()
-                proof_data = self.hash+proof
+                if getattr(self, "low_memory_proof_bytes", None) != None:
+                    proof_data = self.hash+self.low_memory_proof_bytes
+                else:
+                    digest = Hashes.ext_sha256()
+                    digest.update(self.data)
+                    digest.update(self.hash)
+                    proof = digest.digest()
+                    proof_data = self.hash+proof
                 if not self.ensure_link(): return
                 proof_packet = RNS.Packet(self.link, proof_data, packet_type=RNS.Packet.PROOF, context=RNS.Packet.RESOURCE_PRF)
                 proof_packet.send()
@@ -887,34 +1235,39 @@ class Resource:
 
             if not self.status == Resource.FAILED:
                 self.status = Resource.TRANSFERRING
-                part_data = packet.data
-                part_hash = self.get_map_hash(part_data)
+                if self.low_memory:
+                    if not self._low_memory_receive_part(packet):
+                        self.receiving_part = False
+                        return
+                else:
+                    part_data = packet.data
+                    part_hash = self.get_map_hash(part_data)
 
-                search_start = self.consecutive_completed_height+1
-                i = search_start
-                for map_hash in self.hashmap[search_start:search_start+self.window]:
-                    if map_hash == part_hash:
-                        if self.parts[i] == None:
+                    search_start = self.consecutive_completed_height+1
+                    i = search_start
+                    for map_hash in self.hashmap[search_start:search_start+self.window]:
+                        if map_hash == part_hash:
+                            if self.parts[i] == None:
 
-                            # Insert data into parts list
-                            self.parts[i] = part_data
-                            self.rtt_rxd_bytes += len(part_data)
-                            self.received_count += 1
-                            self.outstanding_parts -= 1
+                                # Insert data into parts list
+                                self.parts[i] = part_data
+                                self.rtt_rxd_bytes += len(part_data)
+                                self.received_count += 1
+                                self.outstanding_parts -= 1
 
-                            # Update consecutive completed pointer
-                            cp = self.consecutive_completed_height + 1
-                            while cp < len(self.parts) and self.parts[cp] != None:
-                                self.consecutive_completed_height = cp
-                                cp += 1
+                                # Update consecutive completed pointer
+                                cp = self.consecutive_completed_height + 1
+                                while cp < len(self.parts) and self.parts[cp] != None:
+                                    self.consecutive_completed_height = cp
+                                    cp += 1
 
-                            if self.__progress_callback != None:
-                                try:
-                                    self.__progress_callback(self)
-                                except Exception as e:
-                                    RNS.log("Error while executing progress callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
+                                if self.__progress_callback != None:
+                                    try:
+                                        self.__progress_callback(self)
+                                    except Exception as e:
+                                        RNS.log("Error while executing progress callback from "+str(self)+". The contained exception was: "+str(e), RNS.LOG_ERROR)
 
-                    i += 1
+                        i += 1
 
                 self.receiving_part = False
 
@@ -958,6 +1311,10 @@ class Resource:
     def request_next(self):
         while self.receiving_part:
             sleep(0.001)
+
+        if self.low_memory:
+            self._low_memory_request_next()
+            return
 
         if not self.status == Resource.FAILED:
             if not self.waiting_for_hmu:
@@ -1125,6 +1482,8 @@ class Resource:
         """
         Cancels transferring the resource.
         """
+        if getattr(self, "low_memory", False):
+            self._low_memory_cleanup()
         if self.next_segment: self.next_segment.cancel()
 
         if self.status == Resource.CORRUPT:
