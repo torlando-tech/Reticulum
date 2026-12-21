@@ -1029,9 +1029,20 @@ class Resource:
             except Exception: pass
             setattr(self, attr, None)
 
+    def _low_memory_release_streaming_state(self):
+        self.low_memory_reorder = None
+        self.low_memory_decryptor = None
+        self.low_memory_decomp = None
+        self.low_memory_hashmap = None
+        self.low_memory_received = None
+        self.low_memory_hash = None
+        self.low_memory_proof = None
+        self.low_memory_meta_header = None
+        self.low_memory_meta_left = 0
+
     def _low_memory_cleanup(self):
         self._low_memory_close_files()
-        self.low_memory_reorder = None
+        self._low_memory_release_streaming_state()
         for path in (self.storagepath, self.meta_storagepath):
             try:
                 if path and os.path.isfile(path): os.unlink(path)
@@ -1050,13 +1061,13 @@ class Resource:
                     RNS.log("Decompressed resource did not conclude the compression stream. The resource was rejected.", RNS.LOG_ERROR)
                 else:
                     self._low_memory_close_files()
-                    self.low_memory_reorder = None
                     self.low_memory_hash.update(self.random_hash)
                     calculated_hash = self.low_memory_hash.digest()
                     if calculated_hash == self.hash:
                         self.low_memory_proof.update(self.hash)
                         self.low_memory_proof_bytes = self.low_memory_proof.digest()
                         self.status = Resource.COMPLETE
+                        self._low_memory_release_streaming_state()
                         self.prove()
                     else:
                         self.status = Resource.CORRUPT

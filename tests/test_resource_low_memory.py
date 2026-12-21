@@ -322,6 +322,12 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertFalse(os.path.exists(resource.meta_storagepath))
         self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
         self.assertFalse(resource.low_memory_reorder)
+        self.assertIsNone(resource.low_memory_decomp)
+        self.assertIsNone(resource.low_memory_decryptor)
+        self.assertIsNone(resource.low_memory_hashmap)
+        self.assertIsNone(resource.low_memory_received)
+        self.assertIsNone(resource.low_memory_hash)
+        self.assertIsNone(resource.low_memory_proof)
 
     def test_low_memory_split_segment_appends_to_storagepath(self):
         first_payload = os.urandom(512)
@@ -383,6 +389,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertFalse(os.path.exists(resource.storagepath))
         self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
         self.assertFalse(resource.low_memory_reorder)
+        self.assertIsNone(resource.low_memory_decomp)
+        self.assertIsNone(resource.low_memory_decryptor)
 
     def test_low_memory_hashmap_update_and_request_next(self):
         payload = os.urandom(1024)
@@ -536,6 +544,21 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(resource.status, Resource.COMPLETE)
         self.assertEqual(received, [payload])
         self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+
+    def test_low_memory_compressed_intermediate_segment_releases_streaming_state(self):
+        payload = b"compressible segment payload " * 40000
+        resource = self._make_resource(payload, compressed=True, segment_index=1, total_segments=2)
+        self._populate_hashmap(resource)
+        self._feed_parts(resource)
+        self._run_assembly(resource)
+        self.assertEqual(resource.status, Resource.COMPLETE)
+        self.assertTrue(os.path.isfile(resource.storagepath))
+        self.assertIsNone(resource.low_memory_decomp)
+        self.assertIsNone(resource.low_memory_decryptor)
+        self.assertIsNone(resource.low_memory_hashmap)
+        self.assertIsNone(resource.low_memory_received)
+        self.assertIsNone(resource.low_memory_hash)
+        self.assertIsNone(resource.low_memory_proof)
 
 
 if __name__ == "__main__":
