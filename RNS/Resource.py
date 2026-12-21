@@ -807,7 +807,7 @@ class Resource:
         self.hashmap = [None] * self.total_parts
         self.low_memory_hashmap = None
         self.low_memory_received = None
-        self.low_memory_ct_path = self.storagepath + ".ct"
+        self.low_memory_reorder = None
         self.low_memory_decryptor = None
         self.low_memory_decomp = None
         self.low_memory_hash = None
@@ -819,7 +819,6 @@ class Resource:
         self.low_memory_meta_file = None
         self.low_memory_proof_bytes = None
         self.low_memory_flushed = -1
-        self.low_memory_ct_unsynced = 0
         self.low_memory_plain_unsynced = 0
 
     def _low_memory_begin(self, decryptor):
@@ -828,6 +827,7 @@ class Resource:
         self.hashmap = None
         self.low_memory_hashmap = bytearray(self.total_parts * Resource.MAPHASH_LEN)
         self.low_memory_received = bytearray((self.total_parts + 7) // 8)
+        self.low_memory_reorder = {}
         self.low_memory_decryptor = decryptor
         self.low_memory_hash = RNS.Cryptography.Hashes.ext_sha256()
         self.low_memory_proof = RNS.Cryptography.Hashes.ext_sha256()
@@ -835,7 +835,7 @@ class Resource:
         self.low_memory_meta_header = b"" if (self.has_metadata and self.segment_index == 1) else None
         self.low_memory_meta_left = 0
         self.low_memory_meta_file = None
-        self.low_memory_ct_file = open(self.low_memory_ct_path, "w+b")
+        self.low_memory_flushed = -1
         self.low_memory_plaintext_file = open(self.storagepath, "wb" if self.segment_index == 1 else "ab")
 
     def _low_memory_is_received(self, idx):
@@ -925,15 +925,11 @@ class Resource:
         if found is None:
             return True
 
-        offset = found * self.sdu
-        self.low_memory_ct_file.seek(offset)
-        self.low_memory_ct_file.write(part_data)
-        self.low_memory_ct_unsynced += len(part_data)
-        if self.low_memory_ct_unsynced >= Resource.LOW_MEMORY_FSYNC_INTERVAL:
-            try: os.fsync(self.low_memory_ct_file.fileno())
-            except Exception: pass
-            self.low_memory_ct_unsynced = 0
-
+        # Only parts inside the current receive window can match the requested
+        # hashmap, so this reorder buffer stays bounded to at most one window
+        # (75 * SDU, ~32 KiB). Direct chunk feeding removes the ciphertext
+        # staging file's full payload-sized file-backed footprint.
+        self.low_memory_reorder[found] = part_data if isinstance(part_data, bytes) else bytes(part_data)
         self._low_memory_mark_received(found)
         self.rtt_rxd_bytes += len(part_data)
         self.received_count += 1
@@ -964,12 +960,9 @@ class Resource:
         f = self.low_memory_flushed + 1
         h = self.consecutive_completed_height
         while f <= h:
-            offset = f * self.sdu
-            length = min(self.sdu, self.size - offset)
-            self.low_memory_ct_file.seek(offset)
-            data = self.low_memory_ct_file.read(length)
-            if len(data) != length:
-                raise ValueError("Low-memory ciphertext staging file is shorter than expected")
+            data = self.low_memory_reorder.pop(f, None)
+            if data is None:
+                raise ValueError("Low-memory ciphertext reorder buffer is missing a contiguous part")
             plaintext = self.low_memory_decryptor.update(data)
             if plaintext:
                 self._low_memory_plaintext(plaintext)
@@ -1029,7 +1022,7 @@ class Resource:
                 self.low_memory_plain_unsynced = 0
 
     def _low_memory_close_files(self):
-        for attr in ("low_memory_ct_file", "low_memory_plaintext_file", "low_memory_meta_file"):
+        for attr in ("low_memory_plaintext_file", "low_memory_meta_file"):
             file_obj = getattr(self, attr, None)
             try:
                 if file_obj is not None: file_obj.close()
@@ -1038,7 +1031,8 @@ class Resource:
 
     def _low_memory_cleanup(self):
         self._low_memory_close_files()
-        for path in (self.low_memory_ct_path, self.storagepath, self.meta_storagepath):
+        self.low_memory_reorder = None
+        for path in (self.storagepath, self.meta_storagepath):
             try:
                 if path and os.path.isfile(path): os.unlink(path)
             except Exception: pass
@@ -1056,15 +1050,13 @@ class Resource:
                     RNS.log("Decompressed resource did not conclude the compression stream. The resource was rejected.", RNS.LOG_ERROR)
                 else:
                     self._low_memory_close_files()
+                    self.low_memory_reorder = None
                     self.low_memory_hash.update(self.random_hash)
                     calculated_hash = self.low_memory_hash.digest()
                     if calculated_hash == self.hash:
                         self.low_memory_proof.update(self.hash)
                         self.low_memory_proof_bytes = self.low_memory_proof.digest()
                         self.status = Resource.COMPLETE
-                        try:
-                            if self.low_memory_ct_path and os.path.isfile(self.low_memory_ct_path): os.unlink(self.low_memory_ct_path)
-                        except Exception: pass
                         self.prove()
                     else:
                         self.status = Resource.CORRUPT
@@ -1097,7 +1089,6 @@ class Resource:
                     data_ref = getattr(self, "data", None)
                     if hasattr(data_ref, "close") and callable(data_ref.close): data_ref.close()
                     if os.path.isfile(self.storagepath): os.unlink(self.storagepath)
-                    if self.low_memory_ct_path and os.path.isfile(self.low_memory_ct_path): os.unlink(self.low_memory_ct_path)
                 except Exception as e:
                     RNS.log(f"Error while cleaning up resource files, the contained exception was: {e}", RNS.LOG_ERROR)
             else:

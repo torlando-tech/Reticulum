@@ -171,8 +171,7 @@ class ResourceLowMemoryTests(unittest.TestCase):
         resource.low_memory = low_memory
         resource.low_memory_hashmap = bytearray(resource.total_parts * Resource.MAPHASH_LEN) if low_memory else None
         resource.low_memory_received = bytearray((resource.total_parts + 7) // 8) if low_memory else None
-        resource.low_memory_ct_path = resource.storagepath + ".ct"
-        resource.low_memory_ct_file = open(resource.low_memory_ct_path, "w+b") if low_memory else None
+        resource.low_memory_reorder = {} if low_memory else None
         resource.low_memory_plaintext_file = open(resource.storagepath, "wb" if segment_index == 1 else "ab") if low_memory else None
         resource.low_memory_decryptor = token.stream_decryptor(resource.size) if low_memory else None
         resource.low_memory_hash = Hashes.ext_sha256() if low_memory else None
@@ -183,7 +182,6 @@ class ResourceLowMemoryTests(unittest.TestCase):
         resource.low_memory_meta_file = None
         resource.low_memory_proof_bytes = None
         resource.low_memory_flushed = -1
-        resource.low_memory_ct_unsynced = 0
         resource.low_memory_plain_unsynced = 0
         resource.low_memory_rh = 0
         resource.low_memory_out_total = 0
@@ -195,7 +193,7 @@ class ResourceLowMemoryTests(unittest.TestCase):
         return resource
 
     def _close_resource_files(self, resource):
-        for attr in ("low_memory_ct_file", "low_memory_plaintext_file", "low_memory_meta_file"):
+        for attr in ("low_memory_plaintext_file", "low_memory_meta_file"):
             file_obj = getattr(resource, attr, None)
             if file_obj is not None:
                 try: file_obj.close()
@@ -305,7 +303,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(resource.status, Resource.COMPLETE)
         self.assertEqual(received, [payload])
         self.assertFalse(os.path.exists(resource.storagepath))
-        self.assertFalse(os.path.exists(resource.low_memory_ct_path))
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertFalse(resource.low_memory_reorder)
 
     def test_low_memory_compressed_with_metadata(self):
         payload = b"compressible payload " * 500
@@ -321,7 +320,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(received, [(metadata, payload)])
         self.assertFalse(os.path.exists(resource.storagepath))
         self.assertFalse(os.path.exists(resource.meta_storagepath))
-        self.assertFalse(os.path.exists(resource.low_memory_ct_path))
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertFalse(resource.low_memory_reorder)
 
     def test_low_memory_split_segment_appends_to_storagepath(self):
         first_payload = os.urandom(512)
@@ -339,7 +339,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(resource.status, Resource.COMPLETE)
         self.assertEqual(received, [first_payload + second_payload])
         self.assertFalse(os.path.exists(resource.storagepath))
-        self.assertFalse(os.path.exists(resource.low_memory_ct_path))
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertFalse(resource.low_memory_reorder)
 
     def test_low_memory_out_of_order_parts(self):
         payload = os.urandom(4096)
@@ -368,7 +369,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self._run_assembly(resource)
         self.assertEqual(resource.status, Resource.CORRUPT)
         self.assertFalse(os.path.exists(resource.storagepath))
-        self.assertFalse(os.path.exists(resource.low_memory_ct_path))
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertFalse(resource.low_memory_reorder)
 
     def test_low_memory_rejects_decompression_bomb(self):
         payload = b"A" * 4096
@@ -379,7 +381,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self._run_assembly(resource)
         self.assertEqual(resource.status, Resource.CORRUPT)
         self.assertFalse(os.path.exists(resource.storagepath))
-        self.assertFalse(os.path.exists(resource.low_memory_ct_path))
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertFalse(resource.low_memory_reorder)
 
     def test_low_memory_hashmap_update_and_request_next(self):
         payload = os.urandom(1024)
@@ -453,7 +456,8 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(len(accepted.low_memory_hashmap), accepted.total_parts * Resource.MAPHASH_LEN)
         self.assertEqual(len(accepted.low_memory_received), (accepted.total_parts + 7) // 8)
         self.assertIsNotNone(accepted.low_memory_decryptor)
-        self.assertIsNotNone(accepted.low_memory_ct_file)
+        self.assertEqual(accepted.low_memory_reorder, {})
+        self.assertFalse(os.path.exists(accepted.storagepath + ".ct"))
         self.assertIsNotNone(accepted.low_memory_plaintext_file)
         self.assertIn(accepted, link.incoming_resources)
         self.assertEqual(len(FakePacket.sent), 1)
@@ -504,6 +508,34 @@ class ResourceLowMemoryTests(unittest.TestCase):
         self.assertEqual(resource.status, Resource.COMPLETE)
         self.assertLess(peak, 1024 * 1024)
         self.assertIsNone(resource.parts)
+        self.assertFalse(resource.low_memory_reorder)
+
+    def test_low_memory_reorder_buffer_is_bounded_and_creates_no_ciphertext_file(self):
+        payload = os.urandom((Resource.WINDOW_MAX - 1) * Resource.SDU)
+        received = []
+        def callback(resource):
+            received.append(resource.data.read())
+        resource = self._make_resource(payload, callback=callback)
+        self.assertEqual(resource.total_parts, Resource.WINDOW_MAX)
+        self._populate_hashmap(resource)
+        resource.window = min(Resource.WINDOW_MAX, resource.total_parts)
+        resource.request_next = lambda: None
+        resource.outstanding_parts = resource.total_parts
+        # Withhold part 0 so every later part waits in the reorder buffer.
+        for idx in range(resource.total_parts - 1, 0, -1):
+            part = resource.ciphertext[idx * resource.sdu:min((idx + 1) * resource.sdu, len(resource.ciphertext))]
+            resource.receive_part(SimpleNamespace(data=part, raw=part))
+            self.assertLessEqual(len(resource.low_memory_reorder), resource.window)
+            self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
+        self.assertEqual(len(resource.low_memory_reorder), resource.total_parts - 1)
+
+        first_part = resource.ciphertext[:resource.sdu]
+        resource.receive_part(SimpleNamespace(data=first_part, raw=first_part))
+        self.assertFalse(resource.low_memory_reorder)
+        self._run_assembly(resource)
+        self.assertEqual(resource.status, Resource.COMPLETE)
+        self.assertEqual(received, [payload])
+        self.assertFalse(os.path.exists(resource.storagepath + ".ct"))
 
 
 if __name__ == "__main__":
